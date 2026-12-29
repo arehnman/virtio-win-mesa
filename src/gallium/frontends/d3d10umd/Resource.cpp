@@ -42,6 +42,7 @@
 #include "util/u_debug.h"
 #include "util/u_math.h"
 #include "util/u_rect.h"
+#include "util/box.h"
 #include "util/u_surface.h"
 #include "util/u_atomic.h"
 #include "util/u_threaded_context.h"
@@ -488,6 +489,9 @@ ReleaseResourceContents(struct pipe_context *pipe, Resource *resource)
    resource->constant_original_stale = false;
    ReleasePublishedConstantBuffer(pipe, resource);
    pipe_resource_reference(&resource->resource, NULL);
+   pipe_resource_reference(&resource->nv12_uv, NULL);
+   free(resource->nv12_map);
+   resource->nv12_map = NULL;
    free(resource->buffer_shadow);
    resource->buffer_shadow = NULL;
    resource->buffer_shadow_size = 0;
@@ -800,6 +804,75 @@ try_resource_format_fallback(struct pipe_screen *screen,
 }
 
 
+/* One D3D11 subresource, two native textures. Keep chroma interleaved.
+ * The staging row pitch covers the same byte width on both planes. */
+static bool
+upload_nv12(struct pipe_context *pipe, Resource *r, const uint8_t *bytes,
+            unsigned pitch, const struct pipe_box &box)
+{
+   if (!bytes || box.x < 0 || box.y < 0 || box.z || box.depth != 1 ||
+       box.width <= 0 || box.height <= 0 || pitch < (unsigned)box.width ||
+       ((box.x | box.y | box.width | box.height) & 1) ||
+       (unsigned)box.x + box.width > r->resource->width0 ||
+       (unsigned)box.y + box.height > r->resource->height0 ||
+       pitch > SIZE_MAX / (box.height + box.height / 2))
+      return false;
+
+   struct pipe_box uv;
+   u_box_2d(box.x / 2, box.y / 2, box.width / 2, box.height / 2, &uv);
+   pipe->texture_subdata(pipe, r->resource, 0, 0, &box, bytes, pitch, 0);
+   pipe->texture_subdata(pipe, r->nv12_uv, 0, 0, &uv,
+                         bytes + (size_t)pitch * box.height, pitch, 0);
+   return true;
+}
+
+static bool
+copy_nv12(struct pipe_context *pipe, Resource *dst, unsigned x, unsigned y,
+          Resource *src, const struct pipe_box &box)
+{
+   if (!dst->nv12_uv || !src->nv12_uv || box.x < 0 || box.y < 0 ||
+       box.z || box.depth != 1 || box.width <= 0 || box.height <= 0 ||
+       ((x | y | box.x | box.y | box.width | box.height) & 1) ||
+       (unsigned)box.x + box.width > src->resource->width0 ||
+       (unsigned)box.y + box.height > src->resource->height0 ||
+       x > dst->resource->width0 || y > dst->resource->height0 ||
+       (unsigned)box.width > dst->resource->width0 - x ||
+       (unsigned)box.height > dst->resource->height0 - y)
+      return false;
+   struct pipe_box uv;
+   u_box_2d(box.x / 2, box.y / 2, box.width / 2, box.height / 2, &uv);
+   pipe->resource_copy_region(pipe, dst->resource, 0, x, y, 0, src->resource, 0, &box);
+   pipe->resource_copy_region(pipe, dst->nv12_uv, 0, x / 2, y / 2, 0, src->nv12_uv, 0, &uv);
+   return true;
+}
+
+static bool
+read_nv12(struct pipe_context *pipe, Resource *r, uint8_t *dst, unsigned flags)
+{
+   unsigned w = r->resource->width0;
+   struct pipe_resource *planes[] = {r->resource, r->nv12_uv};
+   for (unsigned i = 0; i < 2; ++i) {
+      struct pipe_resource *tex = planes[i];
+      struct pipe_box box;
+      u_box_2d(0, 0, tex->width0, tex->height0, &box);
+      struct pipe_transfer *transfer = NULL;
+      const uint8_t *p = (const uint8_t *)pipe->texture_map(
+         pipe, tex, 0, PIPE_MAP_READ | flags, &box, &transfer);
+      if (!p)
+         return false;
+      if (transfer->stride < w) {
+         pipe_texture_unmap(pipe, transfer);
+         return false;
+      }
+      for (unsigned j = 0; j < tex->height0; ++j) {
+         memcpy(dst, p + (size_t)j * transfer->stride, w);
+         dst += w;
+      }
+      pipe_texture_unmap(pipe, transfer);
+   }
+   return true;
+}
+
 static void
 subResourceBox(struct pipe_resource *resource, // IN
                  UINT SubResource,  // IN
@@ -850,6 +923,8 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    struct pipe_context *pipe = CastPipeContext(hDevice);
    struct pipe_screen *screen = pipe->screen;
    const bool yttrium = is_yttrium_screen(screen);
+   const bool nv12 = pCreateResource->Format == DXGI_FORMAT_NV12 &&
+      yttrium_gdi_debug_get_bool_option("D3D10UMD_YTTRIUM_NV12", false);
    const bool has_primary_desc = pCreateResource->pPrimaryDesc != NULL;
    const bool optional_shared_primary = yttrium && has_primary_desc &&
       (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) &&
@@ -857,6 +932,24 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    const bool scanout_primary = has_primary_desc && !optional_shared_primary;
 
    if (!validate_resource_dimension(pCreateResource)) {
+      SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+      return;
+   }
+
+   // Restrict this path to single-plane views of local, non-array textures.
+   if (nv12 &&
+       (pCreateResource->ResourceDimension != D3D10DDIRESOURCE_TEXTURE2D ||
+        has_primary_desc || pCreateResource->ArraySize != 1 ||
+        pCreateResource->MipLevels != 1 || pCreateResource->SampleDesc.Count != 1 ||
+        pCreateResource->MiscFlags ||
+        (pCreateResource->BindFlags & ~D3D10_DDI_BIND_SHADER_RESOURCE) ||
+        !pCreateResource->pMipInfoList ||
+        !pCreateResource->pMipInfoList[0].TexelWidth ||
+        !pCreateResource->pMipInfoList[0].TexelHeight ||
+        pCreateResource->pMipInfoList[0].TexelWidth > 16384 ||
+        pCreateResource->pMipInfoList[0].TexelHeight > 16384 ||
+        ((pCreateResource->pMipInfoList[0].TexelWidth |
+          pCreateResource->pMipInfoList[0].TexelHeight) & 1))) {
       SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
       return;
    }
@@ -898,7 +991,9 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
                                                   pCreateResource->ArraySize );
    pResource->buffer = templat.target == PIPE_BUFFER;
 
-   if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
+   if (nv12) {
+      templat.format = PIPE_FORMAT_R8_UNORM;
+   } else if (pCreateResource->Format == DXGI_FORMAT_UNKNOWN) {
       assert(pCreateResource->ResourceDimension == D3D10DDIRESOURCE_BUFFER);
       templat.format = PIPE_FORMAT_R8_UINT;
    } else {
@@ -1023,6 +1118,18 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
       SetError(hDevice, E_OUTOFMEMORY);
       goto unlock;
    }
+   if (nv12) {
+      struct pipe_resource uv = templat;
+      uv.format = PIPE_FORMAT_R8G8_UNORM;
+      uv.width0 /= 2;
+      uv.height0 /= 2;
+      if (!is_resource_format_supported(screen, &uv) ||
+          !(pResource->nv12_uv = screen->resource_create(screen, &uv))) {
+         ReleaseResourceContents(pipe, pResource);
+         SetError(hDevice, E_OUTOFMEMORY);
+         goto unlock;
+      }
+   }
    ResourceEvent(RESOURCE_EVENT_CREATE,
                  (uint64_t)(uintptr_t)hResource.pDrvPrivate,
                  (const void *)(uintptr_t)hRTResource.handle,
@@ -1035,9 +1142,27 @@ CreateResource(D3D10DDI_HDEVICE hDevice,                                // IN
    pResource->NumSubResources = pCreateResource->MipLevels * pCreateResource->ArraySize;
    pResource->transfers = (struct pipe_transfer **)calloc(pResource->NumSubResources,
                                                           sizeof *pResource->transfers);
+   if (nv12) {
+      if (!pResource->transfers) {
+         ReleaseResourceContents(pipe, pResource);
+         SetError(hDevice, E_OUTOFMEMORY);
+         goto unlock;
+      }
+      if (pCreateResource->pInitialDataUP) {
+         struct pipe_box box;
+         u_box_2d(0, 0, templat.width0, templat.height0, &box);
+         const auto *initial = pCreateResource->pInitialDataUP;
+         if (!upload_nv12(pipe, pResource, (const uint8_t *)initial->pSysMem,
+                          initial->SysMemPitch, box)) {
+            ReleaseResourceContents(pipe, pResource);
+            SetError(hDevice, E_INVALIDARG);
+            goto unlock;
+         }
+      }
+   }
    RegisterResource(device, pResource, "create", hResource, hRTResource);
 
-   if (pCreateResource->pInitialDataUP) {
+   if (!nv12 && pCreateResource->pInitialDataUP) {
       if (pResource->buffer) {
          assert(pResource->NumSubResources == 1);
          const D3D10_DDIARG_SUBRESOURCE_UP* pInitialDataUP =
@@ -1353,6 +1478,35 @@ ResourceMap(D3D10DDI_HDEVICE hDevice,                                // IN
    Resource *pResource = CastResource(hResource);
    struct pipe_resource *resource = pResource->resource;
 
+   if (pResource->nv12_uv) {
+      unsigned w = resource->width0, h = resource->height0;
+      if (SubResource || pResource->nv12_map ||
+          (DDIMap != D3D10_DDI_MAP_READ && DDIMap != D3D10_DDI_MAP_READWRITE &&
+           DDIMap != D3D10_DDI_MAP_WRITE && DDIMap != D3D10_DDI_MAP_WRITE_DISCARD)) {
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      bool read = DDIMap == D3D10_DDI_MAP_READ || DDIMap == D3D10_DDI_MAP_READWRITE;
+      unsigned n = w * (h + h / 2);
+      uint8_t *tmp = (uint8_t *)calloc(1, n);
+      if (!tmp) {
+         SetError(hDevice, E_OUTOFMEMORY);
+         return;
+      }
+      unsigned flags = Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT ? PIPE_MAP_DONTBLOCK : 0;
+      if (read && !read_nv12(pipe, pResource, tmp, flags)) {
+         free(tmp);
+         SetError(hDevice, flags ? DXGI_ERROR_WAS_STILL_DRAWING : E_FAIL);
+         return;
+      }
+      pResource->nv12_write = DDIMap != D3D10_DDI_MAP_READ;
+      pResource->nv12_map = tmp;
+      pMappedSubResource->pData = tmp;
+      pMappedSubResource->RowPitch = w;
+      pMappedSubResource->DepthPitch = n;
+      return;
+   }
+
    unsigned usage;
    bool preserve_constant_buffer_contents = true;
    switch (DDIMap) {
@@ -1454,6 +1608,20 @@ ResourceUnmap(D3D10DDI_HDEVICE hDevice,      // IN
 
    assert(SubResource < pResource->NumSubResources);
 
+   if (pResource->nv12_uv) {
+      if (!pResource->nv12_map || SubResource) {
+         SetError(hDevice, E_INVALIDARG);
+         return;
+      }
+      if (pResource->nv12_write) {
+         struct pipe_box box;
+         u_box_2d(0, 0, pResource->resource->width0, pResource->resource->height0, &box);
+         upload_nv12(pipe, pResource, pResource->nv12_map, pResource->resource->width0, box);
+      }
+      free(pResource->nv12_map);
+      pResource->nv12_map = NULL;
+      return;
+   }
    if (pResource->transfers[SubResource]) {
       if (pResource->buffer) {
          pipe_buffer_unmap(pipe, pResource->transfers[SubResource]);
@@ -1612,6 +1780,15 @@ ResourceCopy(D3D10DDI_HDEVICE hDevice,          // IN
 
    struct pipe_resource *dst_resource = pDstResource->resource;
    struct pipe_resource *src_resource = pSrcResource->resource;
+   if (pSrcResource->nv12_uv || pDstResource->nv12_uv) {
+      struct pipe_box box;
+      u_box_2d(0, 0, src_resource->width0, src_resource->height0, &box);
+      if (src_resource->width0 != dst_resource->width0 ||
+          src_resource->height0 != dst_resource->height0 ||
+          !copy_nv12(pipe, pDstResource, 0, 0, pSrcResource, box))
+         SetError(hDevice, E_INVALIDARG);
+      return;
+   }
    bool compatible;
    bool fallback_compatible;
 
@@ -1754,6 +1931,12 @@ ResourceCopyRegion(D3D10DDI_HDEVICE hDevice,                // IN
       src_box.depth  = u_minify(src_resource->depth0,  src_level);
    }
 
+   if (pSrcResource->nv12_uv || pDstResource->nv12_uv) {
+      if (DstSubResource || SrcSubResource || DstZ ||
+          !copy_nv12(pipe, pDstResource, DstX, DstY, pSrcResource, src_box))
+         SetError(hDevice, E_INVALIDARG);
+      return;
+   }
    const bool yttrium_srgb_copy = is_yttrium_screen(pipe->screen) &&
       areYttriumSrgbCopyFormatsCompatible(src_resource, dst_resource);
    if (areResourcesCompatible(src_resource, dst_resource) ||
@@ -1948,6 +2131,12 @@ ResourceUpdateSubResourceUP(D3D10DDI_HDEVICE hDevice,                // IN
       subResourceBox(dst_resource, DstSubResource, &level, &box);
    }
 
+   if (pDstResource->nv12_uv) {
+      if (DstSubResource || !upload_nv12(pipe, pDstResource, (const uint8_t *)pSysMemUP,
+                                        RowPitch, box))
+         SetError(hDevice, E_INVALIDARG);
+      return;
+   }
    if (pDstResource->buffer &&
        ConstantBufferPublicationEligible(pDevice, pDstResource)) {
       if (ConstantBufferPublicationUpdateHasCompleteContents(

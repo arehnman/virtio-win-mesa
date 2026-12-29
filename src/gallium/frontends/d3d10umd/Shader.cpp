@@ -1010,6 +1010,10 @@ GetPipeShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hRenderTargetView)
    Resource *res = pShaderResourceView->resource;
    if (!res || !res->resource) return currentSurface;
 
+   // Chroma SRVs have their own backing even though the DDI resource is shared.
+   if (res->nv12_uv && currentSurface->texture == res->nv12_uv)
+      return currentSurface;
+
    if (currentSurface->texture != res->resource) {
       struct pipe_context *pipe = currentSurface->context;
       struct pipe_sampler_view *newView = pipe->create_sampler_view(pipe, res->resource, currentSurface);
@@ -3685,6 +3689,24 @@ CalcPrivateShaderResourceViewSize11(
 }
 
 
+/* D3D11 chooses an NV12 plane through the format of the view. */
+static struct pipe_resource *
+shader_view_plane(Resource *r, DXGI_FORMAT format)
+{
+   if (!r || !r->nv12_uv)
+      return r ? r->resource : NULL;
+   switch (format) {
+   case DXGI_FORMAT_R8_UNORM:
+   case DXGI_FORMAT_R8_UINT:
+      return r->resource;
+   case DXGI_FORMAT_R8G8_UNORM:
+   case DXGI_FORMAT_R8G8_UINT:
+      return r->nv12_uv;
+   default:
+      return NULL;
+   }
+}
+
 /*
  * ----------------------------------------------------------------------
  *
@@ -3720,7 +3742,7 @@ CreateShaderResourceView(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
-   resource = CastPipeResource(pCreateSRView->hDrvResource);
+   resource = shader_view_plane(pSRView->resource, pCreateSRView->Format);
    format = FormatTranslate(pCreateSRView->Format, false);
    const bool buffer_structured =
       pSRView->resource &&
@@ -3865,7 +3887,7 @@ CreateShaderResourceView1(
 
    struct pipe_sampler_view desc;
    memset(&desc, 0, sizeof desc);
-   resource = CastPipeResource(pCreateSRView->hDrvResource);
+   resource = shader_view_plane(pSRView->resource, pCreateSRView->Format);
    format = FormatTranslate(pCreateSRView->Format, false);
    const bool buffer_structured =
       pSRView->resource &&
