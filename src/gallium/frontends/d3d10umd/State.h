@@ -259,6 +259,9 @@ struct Resource
    bool buffer;
    bool yttrium_primary;
    struct pipe_resource *resource;
+   struct pipe_resource *nv12_uv;
+   uint8_t *nv12_map;
+   bool nv12_write;
    void *buffer_shadow;
    unsigned buffer_shadow_size;
    struct pipe_resource *constant_published_buffer;
