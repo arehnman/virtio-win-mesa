@@ -6733,7 +6733,7 @@ yttrium_venus_layout_pipeline_ubo_uploads(
    if (!util_is_power_of_two_nonzero64(alignment))
       alignment = 256;
 
-retry_layout:
+retry_layout: ;
    /*
     * The watermark resets on batch flush, so on its own it would put the first
     * upload of every batch back at offset 0 - on top of bytes the batches
@@ -9790,7 +9790,7 @@ yttrium_venus2_draw_pipeline(struct yttrium_venus *venus,
       return false;
    }
 
-retry_batch_layout:
+retry_batch_layout: ;
    const VkDeviceSize index_upload_size =
       indexed && !has_index_resource ?
       align64((VkDeviceSize)index_data_size, 4) : 0;
